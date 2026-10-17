@@ -146,6 +146,9 @@ typedef struct Config {
   uint8 aleks_companion_layout;  // 0 = CLASSIC, 1 = TALL
   uint8 aleks_screen_order;  // 0 = game first, 1 = companion first
   bool aleks_x_item_ring;    // second ring assigning the X item
+  /* On-screen badges for the Quick Items and the X item (kShortcutHud_*).
+   * Shows nothing when nothing is bound, so FULL is a safe default. */
+  uint8 aleks_shortcut_hud;
   uint8 aleks_story_guide;   // StoryGuideDetail (0 = OFF)
   // ALEKS shortcuts, one physical control per action (0 = OFF).
   // Same model as the final TMC's ezlo_shortcut: a small index that the
@@ -169,6 +172,23 @@ typedef struct Config {
   uint8 aleks_flip_game_scale, aleks_flip_companion_scale, aleks_flip_gap;
   bool aleks_touch_ui, aleks_tap_equip;
   uint8 msuvolume;
+  /*
+   * MIXER, in percent (100 = untouched).
+   *
+   * music_volume scales the SPC voices a music channel owns AND the MSU-1
+   * stream, because when a pack is playing MSU *is* the music; sfx_volume
+   * scales the voices the SPC engine's SFX ports own.  The split is the
+   * engine's own channel ownership (port1/2/3_active), not a guess about
+   * which voice sounds like a sound effect.
+   */
+  uint8 music_volume;
+  uint8 sfx_volume;
+  /* 0 = OFF (autosave only on exit, as before); otherwise write slot 0 every
+   * N minutes while in normal gameplay. Requires autosave to be on. */
+  uint8 aleks_autosave_minutes;
+  /* Analog stick dead zone, percent of full deflection.  30 is the radius
+   * that used to be hardcoded in main.c (10000/32767). */
+  uint8 aleks_stick_deadzone;
   uint32 features0;
 
   const char *link_graphics;

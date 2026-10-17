@@ -645,7 +645,7 @@ static void ZeldaRunGameLoop() {
 
 void ZeldaInitialize() {
   g_zenv.dma = dma_init(NULL);
-  g_zenv.ppu = ppu_init(NULL);
+  g_zenv.ppu = ppu_init();
   g_zenv.ram = g_ram;
   g_zenv.sram = (uint8*)calloc(8192, 1);
   g_zenv.vram = g_zenv.ppu->vram;
@@ -1313,6 +1313,12 @@ void PatchCommand(char c) {
     StateRecorder_StopReplay(&state_recorder);
   } else if (c == 'E') {
     StateRecoderMultiPatch_Patch(&mp, 0x37f, g_ram[0x37f] ^ 1);
+  } else if (c == 'M') {
+    /* Magic consumption: 0 normal, 1 half, 2 quarter -- the same field the
+     * Magic Cape and the Cane of Byrna read (player.c kCapeDepletionTimers,
+     * ancilla.c kCaneSpark_Magic), so it is the engine's own half-magic and
+     * not a parallel system.  0xf37b is link_magic_consumption. */
+    StateRecoderMultiPatch_Patch(&mp, 0xf37b, (link_magic_consumption + 1) % 3);
   }
   StateRecoderMultiPatch_Commit(&mp);
 }

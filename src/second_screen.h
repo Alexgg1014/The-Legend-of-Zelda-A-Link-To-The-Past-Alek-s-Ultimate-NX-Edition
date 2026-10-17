@@ -82,6 +82,30 @@ void SS_Set3DSDisplayMode(int mode);
 void SS_Set3DSWideEdgeMode(int mode);
 void SS_RequestMemoryDump(const char *dump_dir);
 void SS_RequestRestart(void);
+
+/*
+ * CHEATS.  Queued like every other companion action and applied on the game
+ * thread in SecondScreen_RunFrameHook, never from the UI call: the engine is
+ * mid-frame when a row is tapped, and these write game RAM.
+ *
+ * Each one goes through the engine's own PatchCommand / StateRecoderMultiPatch
+ * path, which is the same mechanism the keyboard cheats have always used and
+ * is replay-safe, rather than poking g_ram behind the recorder's back.
+ */
+enum {
+  kSSCheat_RefillHealth = 0,   /* health + magic filler */
+  kSSCheat_RefillAmmo,         /* bombs + arrows + 100 rupees */
+  kSSCheat_DungeonKey,         /* one small key for the current dungeon */
+  kSSCheat_WalkThroughWalls,   /* toggle */
+  kSSCheat_MagicUse,           /* cycle normal / half / quarter */
+  kSSCheat_Count,
+};
+void SS_RequestCheat(int which);
+/* Row state: 1/0 for walk-through-walls, 0..2 for the magic mode. */
+int SS_GetCheatWalkThroughWalls(void);
+int SS_GetMagicUse(void);
+/* The slot on X is SS_GetEquippedSlotX(), which already reverses
+ * hud_inventory_order and gates on the ItemSwitchLR feature. */
 void SS_RequestQuit(void);
 bool SS_TakeQuitRequest(void);
 unsigned SS_GetFeatures(void);

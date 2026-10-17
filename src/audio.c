@@ -516,6 +516,39 @@ void ZeldaSaveMusicStateToRam_Locked() {
   memcpy(msu_resume_info, &g_msu_player.resume_info, sizeof(g_msu_player.resume_info));
 }
 
+/* The MSU stream IS the music while a pack plays (the SPC player is paused),
+ * so MusicVolume scales it on top of MSUVolume.  Split out of ZeldaEnableMsu
+ * so a volume row can recompute without re-opening the track. */
+static void MsuRecomputeVolumeScale(void) {
+  float pct = g_config.msuvolume * (g_config.music_volume * 0.01f);
+  float volscale = pct * (1.0f / 255 / 100);
+  float stepscale = pct * (60.0f / 256 / 100) / g_config.audio_freq;
+  for (size_t i = 0; i != countof(kVolumeTransitionStepFloat); i++) {
+    kVolumeTransitionStepFloat[i] = kVolumeTransitionStep[i] * stepscale;
+    kVolumeTransitionTargetFloat[i] = kVolumeTransitionTarget[i] * volscale;
+  }
+}
+
+void SpcPlayer_SetMixGains(int music_pct, int sfx_pct);
+
+void ZeldaUpdateAudioVolumes(void) {
+  MsuPlayer *mp = &g_msu_player;
+  ZeldaApuLock();
+  SpcPlayer_SetMixGains(g_config.music_volume, g_config.sfx_volume);
+  MsuRecomputeVolumeScale();
+  /*
+   * A track already playing keeps its own ramp state, which was computed
+   * against the OLD scale.  Rather than snap it, aim it at the new full
+   * volume and let the existing ramp walk it there -- the same mechanism the
+   * game's own fades use, so a slider move is a short glide, not a click.
+   */
+  if (mp->state >= kMsuState_Resuming) {
+    mp->volume_target = kVolumeTransitionTargetFloat[3];
+    mp->volume_step = kVolumeTransitionStepFloat[3];
+  }
+  ZeldaApuUnlock();
+}
+
 void ZeldaEnableMsu(uint8 enable) {
   g_msu_player.volume = 1.0f;
   g_msu_player.enabled = enable;
@@ -527,12 +560,8 @@ void ZeldaEnableMsu(uint8 enable) {
       fprintf(stderr, "Warning: MSU requires: AudioFreq = 44100\n");
   }
 
-  float volscale = g_config.msuvolume * (1.0f / 255 / 100);
-  float stepscale = g_config.msuvolume * (60.0f / 256 / 100) / g_config.audio_freq;
-  for (size_t i = 0; i != countof(kVolumeTransitionStepFloat); i++) {
-    kVolumeTransitionStepFloat[i] = kVolumeTransitionStep[i] * stepscale;
-    kVolumeTransitionTargetFloat[i] = kVolumeTransitionTarget[i] * volscale;
-  }
+  MsuRecomputeVolumeScale();
+  SpcPlayer_SetMixGains(g_config.music_volume, g_config.sfx_volume);
 }
 
 void LoadSongBank(const uint8 *p) {  // 808888

@@ -457,6 +457,13 @@ static int GetIniSection(const char *s) {
   return -1;
 }
 
+/* Mixer percentages are clamped on the way in: a hand-edited 900 would
+ * otherwise be a clipping boot with no way back from the row, which only
+ * ever writes 0..100. */
+static int ClampVolumePct(int v) {
+  return v < 0 ? 0 : v > 100 ? 100 : v;
+}
+
 bool ParseBool(const char *value, bool *result) {
   bool rv = false;
   switch (*value++ | 32) {
@@ -582,6 +589,12 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
       return true;
     } else if (StringEqualsNoCase(key, "ResumeMSU")) {
       return ParseBool(value, &g_config.resume_msu);
+    } else if (StringEqualsNoCase(key, "MusicVolume")) {
+      g_config.music_volume = (uint8)ClampVolumePct(atoi(value));
+      return true;
+    } else if (StringEqualsNoCase(key, "SfxVolume")) {
+      g_config.sfx_volume = (uint8)ClampVolumePct(atoi(value));
+      return true;
     }
   } else if (section == 3) {
     if (StringEqualsNoCase(key, "Autosave")) {
@@ -716,6 +729,25 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
     } else if (StringEqualsNoCase(key, "AleksFlipGameScale")) { g_config.aleks_flip_game_scale = (uint8)atoi(value); return true;
     } else if (StringEqualsNoCase(key, "AleksFlipCompanionScale")) { g_config.aleks_flip_companion_scale = (uint8)atoi(value); return true;
     } else if (StringEqualsNoCase(key, "AleksFlipGap")) { g_config.aleks_flip_gap = (uint8)atoi(value); return true;
+    } else if (StringEqualsNoCase(key, "AleksShortcutHud")) {
+      if (StringEqualsNoCase(value, "Off")) g_config.aleks_shortcut_hud = 0;
+      else if (StringEqualsNoCase(value, "Icons")) g_config.aleks_shortcut_hud = 1;
+      else if (StringEqualsNoCase(value, "Full")) g_config.aleks_shortcut_hud = 2;
+      else return false;
+      return true;
+    } else if (StringEqualsNoCase(key, "AleksAutosaveMinutes")) {
+      int m = atoi(value);
+      /* Only the values the row can produce, so a hand-edited file cannot ask
+       * for a one-second autosave loop. */
+      g_config.aleks_autosave_minutes =
+          (uint8)(m <= 0 ? 0 : m <= 1 ? 1 : m <= 3 ? 3 : m <= 5 ? 5 : 10);
+      return true;
+    } else if (StringEqualsNoCase(key, "AleksStickDeadzone")) {
+      int d = atoi(value);
+      if (d < 10) d = 10;
+      if (d > 60) d = 60;
+      g_config.aleks_stick_deadzone = (uint8)d;
+      return true;
     } else if (StringEqualsNoCase(key, "AleksTouchUI")) return ParseBool(value, &g_config.aleks_touch_ui);
     else if (StringEqualsNoCase(key, "AleksTapToEquip")) return ParseBool(value, &g_config.aleks_tap_equip);
     else if (StringEqualsNoCase(key, "Language")) {
@@ -833,9 +865,14 @@ void Config_SetDefaults(void) {
    */
   g_config.msu_path = "msu/alttp_msu-";
   g_config.msuvolume = 100;
+  g_config.music_volume = 100;
+  g_config.sfx_volume = 100;
 
   // --- gameplay -----------------------------------------------------------
   g_config.autosave = false;         // OFF until it is proven safe on hardware
+  g_config.aleks_shortcut_hud = 2;         // FULL: icon + the button's name
+  g_config.aleks_autosave_minutes = 0;     // exit-only, the v1.2 behaviour
+  g_config.aleks_stick_deadzone = 30;      // the radius main.c used to hardcode
   g_config.features0 = 0;
 
   // --- ALEKS --------------------------------------------------------------
@@ -900,6 +937,8 @@ bool Config_WriteDefaultIni(const char *path) {
     "AleksTouchUI = %s\n"
     "AleksTapToEquip = %s\n"
     "AleksXItemRing = %s\n"
+    "; On-screen Quick Item / X badges: Off, Icons or Full.\n"
+    "AleksShortcutHud = %s\n"
     "AleksStoryGuide = Hints\n"
     "AleksDualGameScale = %u\n"
     "AleksDualCompanionScale = %u\n"
@@ -908,7 +947,12 @@ bool Config_WriteDefaultIni(const char *path) {
     "AleksFlipCompanionScale = %u\n"
     "AleksFlipGap = %u\n"
     "; Autosave is OFF by default; see HARDWARE-HOTFIX-V1.1.md\n"
-    "Autosave = %d\n",
+    "Autosave = %d\n"
+    "; 0 = only on exit.  Otherwise 1, 3, 5 or 10 minutes;\n"
+    ";     needs Autosave = 1.\n"
+    "AleksAutosaveMinutes = %u\n"
+    "; Analog stick dead zone, percent of full deflection (10-60).\n"
+    "AleksStickDeadzone = %u\n",
     g_config.aleks_display_mode == 1 ? "Dual" : g_config.aleks_display_mode == 2 ? "Flip" : "Normal",
     AleksAspect_IniValue(g_config.aleks_gameplay_aspect),
     g_config.aleks_wide_camera ? "Fixed" : "Standard",
@@ -920,9 +964,12 @@ bool Config_WriteDefaultIni(const char *path) {
     g_config.aleks_touch_ui ? "true" : "false",
     g_config.aleks_tap_equip ? "true" : "false",
     g_config.aleks_x_item_ring ? "true" : "false",
+    g_config.aleks_shortcut_hud == 0 ? "Off" :
+    g_config.aleks_shortcut_hud == 1 ? "Icons" : "Full",
     g_config.aleks_dual_game_scale, g_config.aleks_dual_companion_scale, g_config.aleks_dual_gap,
     g_config.aleks_flip_game_scale, g_config.aleks_flip_companion_scale, g_config.aleks_flip_gap,
-    g_config.autosave ? 1 : 0);
+    g_config.autosave ? 1 : 0,
+    g_config.aleks_autosave_minutes, g_config.aleks_stick_deadzone);
 
   fprintf(f,
     "\n[Graphics]\n"
@@ -957,10 +1004,15 @@ bool Config_WriteDefaultIni(const char *path) {
     "EnableMSU = %u\n"
     "; MSU-1 music: a filename PREFIX, so track 1 is <MSUPath>1.pcm.\n"
     "; The default matches how ALTTP MSU-1 packs are normally named.\n"
-    "MSUPath = %s\n",
+    "MSUPath = %s\n"
+    "; Mixer, percent.  MusicVolume also scales the MSU-1 stream.\n"
+    "MSUVolume = %u\n"
+    "MusicVolume = %u\n"
+    "SfxVolume = %u\n",
     g_config.enable_audio ? 1 : 0, g_config.audio_freq,
     g_config.audio_channels, g_config.audio_samples, g_config.enable_msu,
-    g_config.msu_path ? g_config.msu_path : "msu/alttp_msu-");
+    g_config.msu_path ? g_config.msu_path : "msu/alttp_msu-",
+    g_config.msuvolume, g_config.music_volume, g_config.sfx_volume);
 
   fprintf(f,
     "\n[Features]\n"

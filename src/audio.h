@@ -10,6 +10,10 @@ void ZeldaPlayMsuAudioTrack(uint8 track);
 bool ZeldaIsMusicPlaying();
 
 void ZeldaEnableMsu(uint8 enable);
+/* Re-reads MusicVolume / SfxVolume / MSUVolume from the config and applies
+ * them to the running mixer.  Safe to call while the game is playing; it
+ * takes the APU lock itself. */
+void ZeldaUpdateAudioVolumes(void);
 
 void ZeldaRenderAudio(int16 *audio_buffer, int samples, int channels);
 void ZeldaDiscardUnusedAudioFrames();

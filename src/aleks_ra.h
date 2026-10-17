@@ -40,10 +40,25 @@ void AleksRA_Logout(void);
  * reports the real client state so the UI never claims otherwise. */
 bool AleksRA_IsHardcore(void);
 
+/*
+ * A cheat was applied in this session, so stop submitting for the rest of it.
+ *
+ * Hardcore is already forced off here (see the note at the top of
+ * aleks_ra.c), so a cheat breaks no hardcore contract -- but unlocking
+ * softcore achievements with filled hearts and walk-through-walls is still
+ * claiming something that did not happen.  One-way: it is not cleared by
+ * turning the cheat back off, because the cheat already happened.
+ */
+void AleksRA_NoteCheatUsed(void);
+bool AleksRA_CheatsUsed(void);
+
 /* Toast rendering, called from the ONE final overlay stage in the compositor
  * after gameplay + companion + modal have been composed.  Takes the renderer
  * as void* so this header stays includable by files that have no SDL. */
 void AleksRA_DrawToast(void *renderer, int out_w, int out_h);
+/* The overlay stage's shared 5x7 stroke font (aleks_ra_toast.c).  Draws in
+ * the renderer's current draw colour, in real output pixels. */
+void AleksOverlay_Text(void *renderer, const char *s, int x, int y, int px);
 
 /* Cheap state for the crash context.  Never includes credentials. */
 void AleksRA_GetCrashState(int *enabled, int *initialised, int *identified,

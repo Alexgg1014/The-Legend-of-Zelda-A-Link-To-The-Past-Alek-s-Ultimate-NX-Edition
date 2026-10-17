@@ -60,6 +60,7 @@ enum Platform3DSCStickMode {
 #include "story_guide.h"
 #include "aleks_crashctx.h"
 #include "aleks_ra.h"
+#include "aleks_shortcut_hud.h"
 #include "aleks_lang.h"
 #include "aleks_version.h"
 #ifdef __SWITCH__
@@ -117,6 +118,12 @@ void SS_SetFeature(unsigned mask, bool on);
 void SS_SetWideEdgeMode(int mode);
 int  SS_GetWideEdgeMode(void);
 void SS_RequestSaveState(int slot);
+/* Cheats: the five actions are second_screen.h's kSSCheat_* in that order,
+ * which is also the order the CHEATS rows are built in. */
+#define SW_CHEAT_ACTIONS 5
+void SS_RequestCheat(int which);
+int  SS_GetCheatWalkThroughWalls(void);
+int  SS_GetMagicUse(void);
 void SS_RequestLoadState(int slot);
 bool SS_TakeThumbnail(uint32_t *out);
 void SS_SetAutosave(bool on);
@@ -258,7 +265,7 @@ enum {
   SW_ROOT, SW_SCREEN, SW_GRAPHICS, SW_SHADER_PICK, SW_DUAL, SW_FLIP, SW_GAMEPLAY,
   SW_RETRO,
   SW_QOL, SW_ADVANCED, SW_CONTROLS, SW_SHORTCUTS,
-  SW_AUDIO, SW_SYSTEM, SW_STATES,
+  SW_AUDIO, SW_MSU_PICK, SW_SYSTEM, SW_STATES, SW_CHEATS,
   SW_UPDATE,
 };
 
@@ -1609,6 +1616,21 @@ static void update_ini(const char *section, const char *key, const char *value) 
   bool done = false;
   char cur[64] = "";
   char *line = buf;
+  /*
+   * WHERE A *NEW* KEY GOES.
+   *
+   * This used to append "[Section]\nKey = value\n" at the end whenever the
+   * key was not already in the file -- which is every key added after the
+   * player's ini was generated.  A card carrying a September ini came back
+   * from the v1.3 pass with [Sound] and [General] written twice each, once
+   * per new row touched.  The parser copes (it re-enters the section), so it
+   * worked, but the file is the player's and it should not rot.
+   *
+   * So: if the section is already there, the key is inserted at the end of
+   * it; the header is only written when the section itself is missing.
+   */
+  size_t insert_at = 0;
+  bool have_section = false, section_closed = false;
   while (line) {
     char *nl = strchr(line, '\n');
     size_t len = nl ? (size_t)(nl - line) + 1 : strlen(line);
@@ -1618,6 +1640,13 @@ static void update_ini(const char *section, const char *key, const char *value) 
       size_t n = 0;
       while (t[n] && t[n] != '\n' && t[n] != '\r' && n < sizeof(cur) - 1) { cur[n] = t[n]; n++; }
       cur[n] = 0;
+      /* Leaving the first run of our section: stop moving the insert point. */
+      if (have_section && SDL_strcasecmp(cur, section) != 0)
+        section_closed = true;
+      if (!have_section && !SDL_strcasecmp(cur, section)) {
+        have_section = true;
+        insert_at = olen + len;      /* right after the header, for now */
+      }
     } else if (!done && !SDL_strcasecmp(cur, section) &&
                !SDL_strncasecmp(t, key, klen)) {
       const char *after = t + klen;
@@ -1631,10 +1660,35 @@ static void update_ini(const char *section, const char *key, const char *value) 
     }
     memcpy(out + olen, line, len);
     olen += len;
+    /* Track the end of the last real line of our section, so an insert lands
+     * inside it rather than after a trailing blank line. */
+    /* A BLANK line is still a line: *t is the newline there, which passed as
+     * "real content" and pushed the insert point past the blank separator,
+     * landing the new key between the sections instead of inside one. */
+    if (have_section && !section_closed && !SDL_strcasecmp(cur, section) &&
+        *t && *t != '\n' && *t != '\r')
+      insert_at = olen;
     line = nl ? nl + 1 : NULL;
   }
-  if (!done)
-    olen += sprintf(out + olen, "%s\n%s = %s\n", section, key, value);
+  if (!done) {
+    if (have_section) {
+      char ins[256];
+      /* The line we insert after may be the last one in the file and may
+       * have no newline of its own, so carry one in. */
+      bool need_nl = insert_at > 0 && out[insert_at - 1] != '\n';
+      int n = snprintf(ins, sizeof ins, "%s%s = %s\n",
+                       need_nl ? "\n" : "", key, value);
+      if (n > 0 && (size_t)n < sizeof ins) {
+        if (insert_at > olen) insert_at = olen;
+        memmove(out + insert_at + n, out + insert_at, olen - insert_at);
+        memcpy(out + insert_at, ins, (size_t)n);
+        olen += (size_t)n;
+        done = true;
+      }
+    }
+    if (!done)
+      olen += sprintf(out + olen, "%s\n%s = %s\n", section, key, value);
+  }
 
   /* tmp -> flush -> close -> rename.  The rename is the commit point; until
    * it succeeds the original file is still the whole, valid config. */
@@ -2173,17 +2227,112 @@ static uint8 cycle_pct(uint8 cur, int lo, int hi, int step) {
   return (uint8)v;
 }
 
-/* MSU: the engine plays it, we only report whether the user has a pack.
- * -1 not probed yet, 0 none found, 1 present. */
-static int sw_msu_state = -1;
-static int sw_msu_pack(void) {
-  if (sw_msu_state < 0) {
-    FILE *f = fopen("msu/alttp_msu-1.pcm", "rb");
-    if (!f) f = fopen("msu/alttp_msu-2.pcm", "rb");
-    sw_msu_state = f ? 1 : 0;
-    if (f) fclose(f);
+/* audio.c owns the mixer; these are the two entry points the rows need. */
+void ZeldaEnableMsu(uint8 enable);
+void ZeldaUpdateAudioVolumes(void);
+
+/* update_ini takes a string; the volume rows have an int. */
+static const char *sw_int_str(int v) {
+  static char buf[12];
+  snprintf(buf, sizeof buf, "%d", v);
+  return buf;
+}
+
+/* One step of a 0..100 volume, by tens, wrapping at the ends.
+ * Separate from cycle_pct because that one treats 0 as "unset" and snaps to
+ * 100, which is exactly wrong for a volume: 0 is a legitimate value. */
+static uint8 cycle_volume(uint8 cur, int dir) {
+  int v = (int)cur + (dir < 0 ? -10 : 10);
+  if (v > 100) v = 0;
+  if (v < 0) v = 100;
+  return (uint8)v;
+}
+
+/*
+ * MSU-1 PACKS, discovered instead of assumed.
+ *
+ * The row used to probe two hardcoded filenames (msu/alttp_msu-1.pcm and -2),
+ * so a correctly installed pack with any other prefix -- which is most of
+ * them -- reported NO PACK and the only fix was to edit the ini by hand.
+ *
+ * MSUPath is a filename PREFIX: audio.c opens "<prefix><track>.pcm|.opuz".
+ * So a pack is identified by its track 1: anything in msu/ named "<x>1.pcm"
+ * or "<x>1.opuz" is a pack whose prefix is "msu/<x>".  Track 1 is the title
+ * theme and every pack has it.
+ */
+#define SW_MAX_MSU_PACKS 24
+#define SW_MSU_PREFIX_MAX 80
+static char sw_msu_prefix[SW_MAX_MSU_PACKS][SW_MSU_PREFIX_MAX];
+static int sw_msu_count = -1;          /* -1 = not scanned yet */
+
+static void sw_scan_msu(void) {
+  DIR *dir;
+  struct dirent *ent;
+  sw_msu_count = 0;
+  dir = opendir("msu");
+  if (!dir) return;
+  while (sw_msu_count < SW_MAX_MSU_PACKS && (ent = readdir(dir)) != NULL) {
+    const char *name = ent->d_name;
+    const char *dot = strrchr(name, '.');
+    size_t stem;
+    if (name[0] == '.' || !dot) continue;
+    if (SDL_strcasecmp(dot, ".pcm") && SDL_strcasecmp(dot, ".opuz")) continue;
+    stem = (size_t)(dot - name);
+    if (stem < 1 || name[stem - 1] != '1') continue;   /* track 1 only */
+    snprintf(sw_msu_prefix[sw_msu_count], SW_MSU_PREFIX_MAX,
+             "msu/%.*s", (int)(stem - 1), name);
+    sw_msu_count++;
   }
-  return sw_msu_state;
+  closedir(dir);
+  qsort(sw_msu_prefix, (size_t)sw_msu_count, SW_MSU_PREFIX_MAX,
+        sw_shader_compare);
+}
+
+static int sw_msu_pack(void) {
+  if (sw_msu_count < 0) sw_scan_msu();
+  return sw_msu_count > 0;
+}
+
+/* "msu/alttp_msu-" -> "ALTTP_MSU": what the player sees on the picker row. */
+static const char *sw_msu_display(int i) {
+  /* One buffer PER ROW: the picker builds every row in one pass and sw_rows
+   * only keeps pointers, so a single shared static would make every row show
+   * the last pack's name. */
+  static char bufs[SW_MAX_MSU_PACKS][SW_MSU_PREFIX_MAX];
+  char *buf;
+  const char *p;
+  size_t n;
+  if (i < 0 || i >= SW_MAX_MSU_PACKS) return "-";
+  buf = bufs[i];
+  p = sw_msu_prefix[i];
+  if (!SDL_strncasecmp(p, "msu/", 4)) p += 4;
+  snprintf(buf, SW_MSU_PREFIX_MAX, "%s", p);
+  n = strlen(buf);
+  while (n && (buf[n - 1] == '-' || buf[n - 1] == '_' || buf[n - 1] == ' '))
+    buf[--n] = 0;
+  return buf[0] ? buf : "(ROOT)";
+}
+
+/* Which discovered pack the config is pointing at, or -1. */
+static int sw_msu_selected(void) {
+  int i;
+  if (!g_config.msu_path) return -1;
+  for (i = 0; i < sw_msu_count; i++)
+    if (!SDL_strcasecmp(sw_msu_prefix[i], g_config.msu_path)) return i;
+  return -1;
+}
+
+static void sw_select_msu_pack(int i) {
+  /* g_config.msu_path is a borrowed pointer into the parsed ini buffer, so a
+   * runtime choice needs storage that outlives this call. */
+  static char chosen[SW_MSU_PREFIX_MAX];
+  if (i < 0 || i >= sw_msu_count) return;
+  snprintf(chosen, sizeof chosen, "%s", sw_msu_prefix[i]);
+  g_config.msu_path = chosen;
+  update_ini("[Sound]", "MSUPath", chosen);
+  /* Takes effect on the next track change: the file currently playing keeps
+   * playing from the pack it was opened from. */
+  ZeldaEnableMsu(g_config.enable_msu);
 }
 
 /* ---- save-state slots ------------------------------------------------- */
@@ -2519,8 +2668,30 @@ static int sw_build(int menu) {
     ROW("STORY GUIDE", g_config.aleks_story_guide == kStoryGuideOff ? "OFF" :
                        g_config.aleks_story_guide == kStoryGuideObjectives ? "OBJECTIVES" :
                        g_config.aleks_story_guide == kStoryGuideHints ? "HINTS" : "DETAILED");
+    ROW("SHORTCUT HUD", g_config.aleks_shortcut_hud == kShortcutHud_Off ? "OFF" :
+                        g_config.aleks_shortcut_hud == kShortcutHud_Icons ? "ICONS" : "FULL");
     SUB("QOL");
     SUB("ADVANCED");
+    SUB("CHEATS");
+    break;
+
+  /*
+   * CHEATS.  Every row queues SS_RequestCheat and nothing else: the apply
+   * happens on the game thread (second_screen.c's frame hook) because these
+   * write game RAM, and the engine is mid-frame when a row is tapped.
+   */
+  case SW_CHEATS:
+    ROW("REFILL HEARTS AND MAGIC", NULL);
+    ROW("REFILL BOMBS AND ARROWS", NULL);
+    ROW("DUNGEON KEY", NULL);
+    ROW("WALK THROUGH WALLS", sw_onoff(SS_GetCheatWalkThroughWalls()));
+    ROW("MAGIC USE", SS_GetMagicUse() == 1 ? "HALF" :
+                     SS_GetMagicUse() == 2 ? "QUARTER" : "NORMAL");
+    /* Read-only, and deliberately on the page itself rather than buried in a
+     * readme: the player should know the cost before they tap. */
+    ROW("RETROACHIEVEMENTS",
+        AleksRA_CheatsUsed() ? "IDLE - CHEATS USED" : "IDLE AFTER A CHEAT");
+    ROW("ONLY WORKS WHILE PLAYING", NULL);
     break;
 
   /* The engine's own quality-of-life flags (features.h).  Nothing here
@@ -2543,6 +2714,7 @@ static int sw_build(int menu) {
     SS_GetGamepadControls(pad_controls);
     for (int i = 0; i < 12; i++)
       ROW(kPadCmdNames[i], sw_button_label(pad_controls[i]));
+    ROW("STICK DEAD ZONE", FMT("%u%%", (unsigned)g_config.aleks_stick_deadzone));
     SUB("ALEKS SHORTCUTS");
     ROW("RESET DEFAULTS", NULL);
     break;
@@ -2561,13 +2733,37 @@ static int sw_build(int menu) {
     break;
 
   case SW_AUDIO:
+    ROW("MUSIC VOLUME", FMT("%u%%", (unsigned)g_config.music_volume));
+    ROW("SOUND VOLUME", FMT("%u%%", (unsigned)g_config.sfx_volume));
     ROW("MSU1 MUSIC", sw_msu_pack() ? sw_onoff(g_config.enable_msu)
                                     : "NO PACK");
+    /* Both MSU rows stay in place with a pack absent -- fixed indices -- but
+     * read as unavailable rather than offering a number that does nothing. */
+    ROW("MSU VOLUME", sw_msu_pack() ? FMT("%u%%", (unsigned)g_config.msuvolume)
+                                    : "NO PACK");
+    ROW("MSU PACK", sw_msu_pack()
+                        ? (sw_msu_selected() >= 0 ? sw_msu_display(sw_msu_selected())
+                                                  : "NOT FOUND")
+                        : "NO PACK");
+    break;
+
+  case SW_MSU_PICK:
+    for (int i = 0; i < sw_msu_count; i++)
+      ROW(sw_msu_display(i), i == sw_msu_selected() ? "*" : NULL);
+    if (sw_msu_count == 0)
+      ROW("DROP A PACK IN msu/", NULL);
     break;
 
   case SW_SYSTEM:
     SUB("SAVE STATES");
     ROW("AUTOSAVE", sw_onoff(g_config.autosave != 0));
+    /* Always present so the rows below keep fixed indices; reads OFF both
+     * when the interval is 0 and when autosave itself is off, because in
+     * both cases nothing periodic happens. */
+    ROW("AUTOSAVE EVERY",
+        (!g_config.autosave || !g_config.aleks_autosave_minutes)
+            ? "OFF"
+            : FMT("%u MIN", (unsigned)g_config.aleks_autosave_minutes));
     ROW("RESET GAME", NULL);
     /* Only languages with a usable pack are ever listed, so this row shows
      * ENGLISH alone until one is extracted. */
@@ -2625,6 +2821,8 @@ static const char *sw_menu_title(int menu) {
   case SW_SHORTCUTS: return "ALEKS SHORTCUTS";
   case SW_CONTROLS: return "CONTROLS";
   case SW_AUDIO:    return "AUDIO";
+  case SW_MSU_PICK: return "MSU-1 PACK";
+  case SW_CHEATS:   return "CHEATS";
   case SW_SYSTEM:   return "SYSTEM";
   case SW_RETRO:    return "RETROACHIEVEMENTS";
   case SW_STATES:   return "SAVE STATES";
@@ -2900,6 +3098,7 @@ static void sw_push(int menu) {
     sw_sanitize_bindings();   /* a mangled ini heals on the way in */
   }
   if (menu == SW_GRAPHICS) sw_scan_shaders();
+  if (menu == SW_AUDIO || menu == SW_MSU_PICK) sw_scan_msu();
   if (menu == SW_STATES) sw_state_refresh_all();
 }
 
@@ -3104,9 +3303,24 @@ static void sw_activate(int menu, int row, int dir) {
                  g_config.aleks_story_guide == kStoryGuideObjectives ? "Objectives" :
                  g_config.aleks_story_guide == kStoryGuideHints ? "Hints" : "Detailed");
       return;
-    case 5: sw_push(SW_QOL); return;
-    case 6: sw_push(SW_ADVANCED); return;
+    case 5: {
+      int m = g_config.aleks_shortcut_hud + (dir < 0 ? 2 : 1);
+      g_config.aleks_shortcut_hud = (uint8)(m % 3);
+      update_ini("[General]", "AleksShortcutHud",
+                 g_config.aleks_shortcut_hud == kShortcutHud_Off ? "Off" :
+                 g_config.aleks_shortcut_hud == kShortcutHud_Icons ? "Icons" : "Full");
+      return;
     }
+    case 6: sw_push(SW_QOL); return;
+    case 7: sw_push(SW_ADVANCED); return;
+    case 8: sw_push(SW_CHEATS); return;
+    }
+    return;
+
+  case SW_CHEATS:
+    /* The last two rows are text, not actions. */
+    if (row >= 0 && row < SW_CHEAT_ACTIONS)
+      SS_RequestCheat(row);
     return;
 
   case SW_QOL: {
@@ -3164,18 +3378,54 @@ static void sw_activate(int menu, int row, int dir) {
       sw_cycle_binding(row, dir);
       return;
     }
-    if (row == 12) { sw_push(SW_SHORTCUTS); return; }
-    if (row == 13) {
+    if (row == 12) {
+      int dz = g_config.aleks_stick_deadzone + (dir < 0 ? -5 : 5);
+      if (dz > 60) dz = 10;
+      if (dz < 10) dz = 60;
+      g_config.aleks_stick_deadzone = (uint8)dz;
+      ini_set_int("AleksStickDeadzone", dz);
+      return;
+    }
+    if (row == 13) { sw_push(SW_SHORTCUTS); return; }
+    if (row == 14) {
       SS_SetGamepadControls(NULL);        /* NULL = restore defaults (queued) */
       sw_controls_dirty = true;           /* persist once it has landed */
     }
     return;
 
   case SW_AUDIO:
-    if (row == 0 && sw_msu_pack()) {
+    switch (row) {
+    case 0:
+      g_config.music_volume = cycle_volume(g_config.music_volume, dir);
+      update_ini("[Sound]", "MusicVolume", sw_int_str(g_config.music_volume));
+      ZeldaUpdateAudioVolumes();
+      break;
+    case 1:
+      g_config.sfx_volume = cycle_volume(g_config.sfx_volume, dir);
+      update_ini("[Sound]", "SfxVolume", sw_int_str(g_config.sfx_volume));
+      ZeldaUpdateAudioVolumes();
+      break;
+    case 2:
+      if (!sw_msu_pack()) break;
       g_config.enable_msu = !g_config.enable_msu;
       update_ini("[Sound]", "EnableMSU", g_config.enable_msu ? "1" : "0");
+      ZeldaEnableMsu(g_config.enable_msu);
+      break;
+    case 3:
+      if (!sw_msu_pack()) break;
+      g_config.msuvolume = cycle_volume(g_config.msuvolume, dir);
+      update_ini("[Sound]", "MSUVolume", sw_int_str(g_config.msuvolume));
+      ZeldaUpdateAudioVolumes();
+      break;
+    case 4:
+      if (sw_msu_pack()) sw_push(SW_MSU_PICK);
+      break;
     }
+    return;
+
+  case SW_MSU_PICK:
+    sw_select_msu_pack(row);
+    sw_pop();
     return;
 
   case SW_SYSTEM:
@@ -3189,8 +3439,19 @@ static void sw_activate(int menu, int row, int dir) {
       update_ini("[General]", "Autosave", g_config.autosave ? "1" : "0");
       return;
     }
-    if (row == 2) { SS_RequestRestart(); return; }
-    if (row == 3) {
+    if (row == 2) {
+      /* OFF -> 1 -> 3 -> 5 -> 10 -> OFF.  Only these, matching the parser. */
+      static const uint8 kEvery[5] = { 0, 1, 3, 5, 10 };
+      int at = 0, i;
+      for (i = 0; i < 5; i++)
+        if (kEvery[i] == g_config.aleks_autosave_minutes) at = i;
+      at = (at + (dir < 0 ? 4 : 1)) % 5;
+      g_config.aleks_autosave_minutes = kEvery[at];
+      ini_set_int("AleksAutosaveMinutes", kEvery[at]);
+      return;
+    }
+    if (row == 3) { SS_RequestRestart(); return; }
+    if (row == 4) {
       /* Cycles only over languages that actually have a pack, so an
        * unavailable one can never be selected. */
       /*
@@ -3215,7 +3476,7 @@ static void sw_activate(int menu, int row, int dir) {
       sw_confirm_close_overlay = false;
     }
 #ifdef __SWITCH__
-    if (row == 4) sw_push(SW_UPDATE);
+    if (row == 5) sw_push(SW_UPDATE);
 #endif
     return;
 
@@ -4521,6 +4782,23 @@ bool SecondScreenSDL_InitSwitch(SDL_Window *window, SDL_Renderer *renderer) {
 
 // The finished 320x240 companion frame, or NULL until the engine has parsed
 // zelda3_assets.dat and the first draw has run.
+/*
+ * Published for the overlay stage (aleks_shortcut_hud.c).
+ *
+ * The icon atlas is an ordinary STATIC texture, not a render target, so it is
+ * safe to draw from after the companion's target has been resolved -- which
+ * is the one thing the toast's header warns about.  NULL until the companion
+ * has been built at least once; the HUD treats that as "draw nothing".
+ */
+SDL_Texture *SecondScreenSDL_GetIconTexture(void) { return tex_icons; }
+
+/* The physical name of a shortcut-button choice, from the same table the
+ * binding rows show, so a badge and its row can never disagree. */
+const char *SS_ShortcutChoiceLabel(int choice) {
+  if (choice <= 0 || choice >= SW_SHORTCUT_CHOICES) return NULL;
+  return sw_button_label(kShortcutButtons[choice]);
+}
+
 SDL_Texture *SecondScreenSDL_GetTexture(void) {
   return ss_target;
 }

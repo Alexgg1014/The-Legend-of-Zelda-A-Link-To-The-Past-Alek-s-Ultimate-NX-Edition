@@ -84,6 +84,12 @@ static void toast_text(SDL_Renderer *r, const char *s, int x, int y, int px) {
   }
 }
 
+/* Published for the other overlay-stage drawers (the shortcut HUD), so the
+ * overlay has one font instead of a copy per feature. */
+void AleksOverlay_Text(void *rr, const char *s, int x, int y, int px) {
+  if (rr && s) toast_text((SDL_Renderer *)rr, s, x, y, px);
+}
+
 void AleksRA_DrawToast(void *rr, int out_w, int out_h) {
   SDL_Renderer *r = (SDL_Renderer *)rr;
   uint32_t now;

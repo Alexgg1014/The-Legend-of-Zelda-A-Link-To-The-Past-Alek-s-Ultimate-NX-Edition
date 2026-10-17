@@ -1,14 +1,16 @@
 {
   "schema": 1,
-  "version": "1.2.2",
+  "version": "1.3.0",
   "channel": "stable",
-  "nro_url": "https://github.com/Alexgg1014/The-Legend-of-Zelda-A-Link-To-The-Past-Alek-s-Ultimate-NX-Edition/releases/download/v1.2.2/Zelda3-ALEKS-NX.nro",
-  "nro_sha256": "bca6d8f5a86a8a14b463635660256a2d699665d744d0679916c92ef1d8522379",
-  "nro_size": 8846630,
+  "nro_url": "https://github.com/Alexgg1014/The-Legend-of-Zelda-A-Link-To-The-Past-Alek-s-Ultimate-NX-Edition/releases/download/v1.3.0/Zelda3-ALEKS-NX.nro",
+  "nro_sha256": "bc6cb2945e454348bf3dd08c1c9bad8d3dafc70754023fbc82e6085f8737e0e1",
+  "nro_size": 8854822,
   "min_updater_schema": 1,
   "changelog": [
-    "Hold ZL+R3 to leave the OpenGL renderer, with an on-screen prompt",
-    "v1.2.1's boot-time escape never worked; fixed and kept as a backup",
-    "Confirmation text no longer garbled in 4:3"
+    "Separate MUSIC and SOUND volumes, plus MSU volume and a pack picker",
+    "On-screen badges for the Quick Items and the X item",
+    "A cheats page; RetroAchievements goes idle once a cheat is used",
+    "Autosave every 1 to 10 minutes while playing",
+    "Configurable stick dead zone"
   ]
 }

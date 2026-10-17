@@ -19,6 +19,7 @@
 #include "snes/ppu.h"
 #include "second_screen_tables.h"
 #include "aleks_lang.h"
+#include "aleks_ra.h"
 
 // Save-state thumbnail size, in the 8:7 shape of the 256x224 SNES picture.
 // The JNI/Java sides hardcode the same numbers (as the other render_* do).
@@ -529,6 +530,8 @@ static volatile int g_pending_controls_reset;
 static uint8 g_pending_controls[12];
 static volatile int g_pending_saveload;  // 0 idle, 1 save, 2 load
 static volatile int g_pending_restart;
+/* One bit per kSSCheat_*, drained by the frame hook. */
+static volatile unsigned g_pending_cheats;
 // Save-state slot picker: kSaveLoad_Save/kSaveLoad_Load, -1 when idle.
 static volatile int g_pending_state_cmd = -1;
 static volatile int g_pending_state_slot;
@@ -585,6 +588,14 @@ void SS_AssignSlotX(int slot) {
   if (slot >= 1 && slot <= 20)
     g_pending_assign_x_slot = slot;
 }
+
+void SS_RequestCheat(int which) {
+  if (which >= 0 && which < kSSCheat_Count)
+    g_pending_cheats |= 1u << which;
+}
+
+int SS_GetCheatWalkThroughWalls(void) { return cheatWalkThroughWalls ? 1 : 0; }
+int SS_GetMagicUse(void) { return link_magic_consumption % 3; }
 
 /* g_pending_widescreen carries an ASPECT now (kAleksAspect_*), not a flag;
  * -1 still means idle, and 0/1 happen to be the two values it used to hold,
@@ -823,6 +834,30 @@ void SecondScreen_RunFrameHook(void) {
   } else if (g_pending_controls_set) {
     g_pending_controls_set = 0;
     GamepadMap_SetControls(g_pending_controls);
+  }
+  {
+    unsigned cheats = g_pending_cheats;
+    if (cheats) {
+      g_pending_cheats &= ~cheats;
+      /*
+       * Only in ordinary play.  These patch the filler bytes the HUD drains
+       * over the following frames and a dungeon's key count; during a menu, a
+       * transition or the file select there is no meaningful "current
+       * dungeon" and the filler would be applied to a HUD that is being
+       * rebuilt.  A cheat asked for outside play is dropped, not deferred --
+       * silently holding a cheat and firing it minutes later is worse.
+       */
+      bool in_play = (main_module_index == 7 || main_module_index == 9) &&
+                     submodule_index == 0;
+      if (in_play) {
+        if (cheats & (1u << kSSCheat_RefillHealth))     PatchCommand('w');
+        if (cheats & (1u << kSSCheat_RefillAmmo))       PatchCommand('W');
+        if (cheats & (1u << kSSCheat_DungeonKey))       PatchCommand('o');
+        if (cheats & (1u << kSSCheat_WalkThroughWalls)) PatchCommand('E');
+        if (cheats & (1u << kSSCheat_MagicUse))         PatchCommand('M');
+        AleksRA_NoteCheatUsed();
+      }
+    }
   }
   if (g_pending_restart) {
     g_pending_restart = 0;

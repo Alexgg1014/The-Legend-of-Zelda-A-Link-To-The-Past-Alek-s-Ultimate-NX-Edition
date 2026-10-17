@@ -73,6 +73,7 @@ static int RemapSdlButton(int button);
 static void HandleGamepadInput(int button, bool pressed);
 static void HandleGamepadAxisInput(int gamepad_id, int axis, int value);
 static void OpenOneGamepad(int i);
+static void MaybePeriodicAutosave(void);
 static void HandleVolumeAdjustment(int volume_adjustment);
 static void LoadAssets();
 static void SwitchDirectory();
@@ -1139,6 +1140,8 @@ int main(int argc, char** argv) {
      * off, unconfigured or offline. */
     AleksRA_DoFrame();
 
+    MaybePeriodicAutosave();
+
     frameCtr++;
 
     if ((g_turbo ^ (is_replay & g_replay_turbo)) && (frameCtr & (g_turbo ? 0xf : 0x7f)) != 0) {
@@ -1687,7 +1690,15 @@ static void HandleGamepadAxisInput(int gamepad_id, int axis, int value) {
     }
     *(axis == SDL_CONTROLLER_AXIS_LEFTX ? &last_x : &last_y) = value;
     int buttons = 0;
-    if (last_x * last_x + last_y * last_y >= 10000 * 10000) {
+    /*
+     * DEAD ZONE, from the config instead of the literal that used to be here.
+     *
+     * 10000/32767 is 30%, so AleksStickDeadzone = 30 reproduces the old
+     * behaviour exactly; a drifting stick wants more, a worn one less.  The
+     * radius is compared squared, as before, so there is no sqrt per event.
+     */
+    int dz = 32767 * (g_config.aleks_stick_deadzone ? g_config.aleks_stick_deadzone : 30) / 100;
+    if (last_x * last_x + last_y * last_y >= dz * dz) {
       // in the non deadzone part, divide the circle into eight 45 degree
       // segments rotated by 22.5 degrees that control which direction to move.
       // todo: do this without floats?
@@ -1730,6 +1741,51 @@ static void HandleGamepadAxisInput(int gamepad_id, int axis, int value) {
     if (value < 12000 || value >= 16000)  // hysteresis
       HandleGamepadInput(axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? kGamepadBtn_L2 : kGamepadBtn_R2, value >= 12000);
   }
+}
+
+/*
+ * PERIODIC AUTOSAVE.
+ *
+ * Until now "Autosave" meant exactly one write, on the way out, so a crash or
+ * a flat battery cost the whole session.  This adds the interval the player
+ * asks for (AleksAutosaveMinutes; 0 keeps the old exit-only behaviour) using
+ * the SAME write as every other autosave path -- slot 0 through
+ * HandleCommand -- so there is one save format and one code path, not two.
+ *
+ * WHERE it is allowed to write is the careful part.  It runs on the game
+ * thread right after a frame has settled, and only while the engine is in
+ * ordinary play (module 7 dungeon / 9 overworld) with no submodule active:
+ * a submodule is a transition, a menu, a fade or a cutscene, which is exactly
+ * where a snapshot would be taken mid-change.  When the player is anywhere
+ * else the timer simply waits, so an interval is a floor, never a promise.
+ */
+static void MaybePeriodicAutosave(void) {
+  static uint32 next_tick;
+  uint32 interval;
+  uint32 now;
+
+  if (!g_config.autosave || !g_config.aleks_autosave_minutes) {
+    next_tick = 0;
+    return;
+  }
+  interval = (uint32)g_config.aleks_autosave_minutes * 60u * 1000u;
+  now = SDL_GetTicks();
+  if (next_tick == 0) {                 /* first armed frame: start counting */
+    next_tick = now + interval;
+    return;
+  }
+  if ((int32)(now - next_tick) < 0)
+    return;
+  if (main_module_index != 7 && main_module_index != 9)
+    return;                             /* not in play: try again next frame */
+  if (submodule_index != 0)
+    return;                             /* mid-transition, mid-menu, fading */
+
+  StartupLog("AUTOSAVE REQUEST reason=periodic minutes=%u",
+             (unsigned)g_config.aleks_autosave_minutes);
+  HandleCommand(kKeys_Save + 0, true);
+  StartupLog("AUTOSAVE COMPLETE reason=periodic");
+  next_tick = SDL_GetTicks() + interval;
 }
 
 static bool LoadRom(const char *filename) {

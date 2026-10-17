@@ -410,7 +410,15 @@ void AleksRA_AutoLoginAfterFirstPresent(void) {
   }
 }
 
+static bool sCheatsUsed;
+
+void AleksRA_NoteCheatUsed(void) { sCheatsUsed = true; }
+bool AleksRA_CheatsUsed(void) { return sCheatsUsed; }
+
 void AleksRA_DoFrame(void) {
+  /* Nothing is evaluated or submitted once a cheat has been applied; the
+   * client stays up so the STATUS row can say why. */
+  if (sCheatsUsed) return;
   if (sClient) rc_client_do_frame(sClient);
 }
 
@@ -452,6 +460,7 @@ const char *AleksRA_UserName(void) {
 
 const char *AleksRA_StatusLine(void) {
   if (!sEnabled) return "DISABLED";
+  if (sCheatsUsed) return "IDLE - CHEATS USED";
   if (sSawServerError && !AleksRA_IsLoggedIn()) return "OFFLINE";
   return sStatus;
 }
@@ -485,7 +494,12 @@ const char *AleksRA_GameLine(void) { return "UNAVAILABLE"; }
 void AleksRA_InteractiveLogin(void) {}
 void AleksRA_Logout(void) {}
 bool AleksRA_IsHardcore(void) { return false; }
+void AleksRA_NoteCheatUsed(void) {}
+bool AleksRA_CheatsUsed(void) { return false; }
 void AleksRA_DrawToast(void *r, int w, int h) { (void)r; (void)w; (void)h; }
+void AleksOverlay_Text(void *r, const char *s, int x, int y, int px) {
+  (void)r; (void)s; (void)x; (void)y; (void)px;
+}
 void AleksRA_GetCrashState(int *a, int *b, int *c, int *d) {
   if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0;
 }

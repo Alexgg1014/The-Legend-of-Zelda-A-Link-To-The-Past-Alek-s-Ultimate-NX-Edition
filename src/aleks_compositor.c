@@ -16,6 +16,7 @@
  */
 
 #include "aleks_compositor.h"
+#include "aleks_shortcut_hud.h"
 #include "aleks_layout.h"
 #include "config.h"
 #include "second_screen.h"
@@ -571,6 +572,19 @@ bool AleksCompositor_Present(SDL_Renderer *r, SDL_Texture *game, const SDL_Rect 
    * pixels and lands identically in NORMAL, DUAL and FLIP -- one call site,
    * so it can never be drawn twice or missed in a mode.
    */
+  /*
+   * The shortcut badges belong over the GAME, not over the whole screen, so
+   * they take the composed game rect.  FLIP is skipped on purpose: its rects
+   * are canvas coordinates that still pass through the 270-degree rotation
+   * (see the geometry log above), and feeding those to a drawer that works in
+   * output pixels would park the badges off the picture.  Mapping them
+   * through flip_scale + rotation is the honest fix and it is a FLIP-geometry
+   * change, which is not something to risk for a HUD.
+   */
+  if (mode != ALEKS_LAYOUT_FLIP) {
+    AleksShortcutHud_Draw(r, g_live_layout.game.x, g_live_layout.game.y,
+                          g_live_layout.game.w, g_live_layout.game.h);
+  }
   AleksRA_DrawToast(r, out_w, out_h);
 
   SDL_RenderPresent(r);

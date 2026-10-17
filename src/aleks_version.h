@@ -6,6 +6,6 @@
 #ifndef ALEKS_VERSION_H_
 #define ALEKS_VERSION_H_
 
-#define ALEKS_NX_VERSION "1.2.2"
+#define ALEKS_NX_VERSION "1.3.0"
 
 #endif  /* ALEKS_VERSION_H_ */

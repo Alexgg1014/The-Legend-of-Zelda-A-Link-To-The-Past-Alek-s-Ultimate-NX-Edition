@@ -147,6 +147,52 @@ static const MemMapSized kSpcPlayer_Maps[] = {
 
 static void PlayNote(SpcPlayer *p, Channel *c, uint8 note);
 
+/*
+ * MUSIC / SFX MIXER.
+ *
+ * The SNES DSP sums its eight voices and the frontend only ever sees the sum,
+ * so a music/effects split cannot be done after mixing.  It has to happen on
+ * the per-voice VOLL/VOLR writes, before they reach the DSP.
+ *
+ * WHICH WRITE IS AN EFFECT IS DECIDED BY THE CALL SITE, NOT BY ENGINE STATE.
+ *
+ * The first version of this inferred it inside Dsp_Write from
+ * port1/2/3_active, the engine's mask of channels currently owned by a sound
+ * effect.  That was wrong on hardware, and the report was exact: SFX VOLUME
+ * did nothing at all, while with MUSIC VOLUME at 0 a sword swing made sound
+ * come back.  The mask is maintained on its own schedule -- a port is claimed
+ * in the start routine, the channel is ticked elsewhere, and the instrument
+ * table (command 0xE0) writes at yet another moment -- so each of the three
+ * SFX write paths landed on a different side of the test.  Reading shared
+ * state to answer a question the caller already knows the answer to is the
+ * whole bug.
+ *
+ * So now there are exactly two ways a voice volume can be written, and they
+ * say which they are:
+ *   WriteVolumeToDsp(..., is_sfx)  -- the envelope path, used by both
+ *   Dsp_WriteSfxVol(...)           -- the three raw SFX writes
+ * Nothing else may write V*VOLL/V*VOLR.  Dsp_Write is a dumb funnel again.
+ *
+ * Gains are 0..256 fixed point.  Both at 100% is bit-for-bit the old output.
+ */
+static int g_spc_music_gain = 256, g_spc_sfx_gain = 256;
+
+void SpcPlayer_SetMixGains(int music_pct, int sfx_pct) {
+  if (music_pct < 0) music_pct = 0;
+  if (music_pct > 100) music_pct = 100;
+  if (sfx_pct < 0) sfx_pct = 0;
+  if (sfx_pct > 100) sfx_pct = 100;
+  g_spc_music_gain = music_pct * 256 / 100;
+  g_spc_sfx_gain = sfx_pct * 256 / 100;
+}
+
+/* Signed: the engine writes a negated volume to invert a channel's phase, and
+ * that sign has to survive the scaling. */
+static uint8 ApplyMixGain(uint8 value, int gain) {
+  if (gain == 256) return value;
+  return (uint8)(int8)((((int)(int8)value) * gain) >> 8);
+}
+
 static void Dsp_Write(SpcPlayer *p, uint8_t reg, uint8 value) {
   DspRegWriteHistory *hist = p->reg_write_history;
   if (hist) {
@@ -158,6 +204,12 @@ static void Dsp_Write(SpcPlayer *p, uint8_t reg, uint8 value) {
   }
   if (p->dsp)
     dsp_write(p->dsp, reg, value);
+}
+
+/* The three raw SFX volume writes go through here instead of Dsp_Write, so
+ * the SFX slider reaches them without anyone having to infer anything. */
+static void Dsp_WriteSfxVol(SpcPlayer *p, uint8_t reg, uint8 value) {
+  Dsp_Write(p, reg, ApplyMixGain(value, g_spc_sfx_gain));
 }
 
 static void Not_Implemented() {
@@ -202,7 +254,7 @@ static void SetupEchoParameter_EDL(SpcPlayer *p, uint8 a) {
   Dsp_Write(p, ESA, (p->echo_parameter_EDL * 8 ^ 0xff) + 0xd1);
 }
 
-static void WriteVolumeToDsp(SpcPlayer *p, Channel *c, uint16 volume) {
+static void WriteVolumeToDsp(SpcPlayer *p, Channel *c, uint16 volume, bool is_sfx) {
   static const uint8 kVolumeTable[22] = {0, 1, 3, 7, 13, 21, 30, 41, 52, 66, 81, 94, 103, 110, 115, 119, 122, 124, 125, 126, 127, 127};
   if (p->is_chan_on & p->cur_chan_bit)
     return;
@@ -217,6 +269,9 @@ static void WriteVolumeToDsp(SpcPlayer *p, Channel *c, uint16 volume) {
     
      
     t = t * c->final_volume >> 8;
+    /* Scaled before the phase inversion, on the magnitude, so a negated
+     * channel ends up at the same level as a normal one. */
+    t = (uint8)ApplyMixGain(t, is_sfx ? g_spc_sfx_gain : g_spc_music_gain);
     if ((c->pan_flag_with_phase_invert << i) & 0x80)
       t = -t;
     Dsp_Write(p, V0VOLL + i + c->index * 16, t);
@@ -491,7 +546,7 @@ static void HandlePanAndSweep(SpcPlayer *p, Channel *c) {
   }
 
   if (p->did_affect_volumepitch_flag)
-    WriteVolumeToDsp(p, c, volume);
+    WriteVolumeToDsp(p, c, volume, false);   /* music */
 
   p->did_affect_volumepitch_flag = 0;
   uint16 pitch = c->pitch;
@@ -586,7 +641,7 @@ static void Chan_HandleTick(SpcPlayer *p, Channel *c) {
   }
 
   if (p->vol_dirty & p->cur_chan_bit)
-    WriteVolumeToDsp(p, c, c->pan_value);
+    WriteVolumeToDsp(p, c, c->pan_value, false);   /* music */
 }
 
 static void Port0_HandleMusic(SpcPlayer *p) {
@@ -839,12 +894,12 @@ static void Sfx_ChannelTick(SpcPlayer *p, Channel *c, bool is_continue) {
         if (p->port1_active & p->current_bit) {
           if (cmd == 0 || !p->channel_67_volume) {
             uint8 volume = cmd;
-            Dsp_Write(p, p->dsp_register_index + V0VOLL, cmd);
+            Dsp_WriteSfxVol(p, p->dsp_register_index + V0VOLL, cmd);
             cmd = p->ram[++p->sfx_sound_ptr_cur];
             if (cmd & 0x80) {
-              Dsp_Write(p, p->dsp_register_index + V0VOLR, volume);
+              Dsp_WriteSfxVol(p, p->dsp_register_index + V0VOLR, volume);
             } else {
-              Dsp_Write(p, p->dsp_register_index + V0VOLR, cmd);
+              Dsp_WriteSfxVol(p, p->dsp_register_index + V0VOLR, cmd);
               cmd = p->ram[++p->sfx_sound_ptr_cur];
             }
           } else {
@@ -853,7 +908,7 @@ static void Sfx_ChannelTick(SpcPlayer *p, Channel *c, bool is_continue) {
         } else {
           c->final_volume = cmd * 2;
           c->pan_flag_with_phase_invert = 10;
-          WriteVolumeToDsp(p, c, (p->sfx_start_arg_pan & 0x80 ? 16 : p->sfx_start_arg_pan & 0x40 ? 4 : 10) << 8);
+          WriteVolumeToDsp(p, c, (p->sfx_start_arg_pan & 0x80 ? 16 : p->sfx_start_arg_pan & 0x40 ? 4 : 10) << 8, true);
           cmd = p->ram[++p->sfx_sound_ptr_cur];
         }
       }
@@ -862,8 +917,8 @@ static void Sfx_ChannelTick(SpcPlayer *p, Channel *c, bool is_continue) {
     if (cmd == 0xe0) {
       const uint8 *ip = p->ram + 0x3E00 + (p->ram[++p->sfx_sound_ptr_cur] * 9);
       uint8 reg = c->index * 16;
-      Dsp_Write(p, reg + V0VOLL, ip[0]);
-      Dsp_Write(p, reg + V0VOLR, ip[1]);
+      Dsp_WriteSfxVol(p, reg + V0VOLL, ip[0]);
+      Dsp_WriteSfxVol(p, reg + V0VOLR, ip[1]);
       Dsp_Write(p, reg + V0PITCHL, ip[2]);
       Dsp_Write(p, reg + V0PITCHH, ip[3]);
       Dsp_Write(p, reg + V0SRCN, ip[4]);
@@ -938,10 +993,10 @@ static void Port1_StartNewSound(SpcPlayer *p) {
       return;
     }
     p->channel_67_volume = p->port1_counter >> 1;
-    Dsp_Write(p, V7VOLL, p->channel_67_volume);
-    Dsp_Write(p, V7VOLR, p->channel_67_volume);
-    Dsp_Write(p, V6VOLL, p->channel_67_volume);
-    Dsp_Write(p, V6VOLR, p->channel_67_volume);
+    Dsp_WriteSfxVol(p, V7VOLL, p->channel_67_volume);
+    Dsp_WriteSfxVol(p, V7VOLR, p->channel_67_volume);
+    Dsp_WriteSfxVol(p, V6VOLL, p->channel_67_volume);
+    Dsp_WriteSfxVol(p, V6VOLR, p->channel_67_volume);
   }
   p->port1_current_bit = p->port1_active;
   if (!p->port1_current_bit)
